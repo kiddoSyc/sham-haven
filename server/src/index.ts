@@ -12,6 +12,7 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { PrismaClient, Role, VerificationStatus, ListingStatus, Prisma, AdminLevel, ReportStatus, ReportTargetType, AgentAccountStatus } from '@prisma/client';
 import { z } from 'zod';
+import { v2 as cloudinary } from 'cloudinary';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -19,21 +20,19 @@ const prisma = new PrismaClient();
 const PORT = Number(process.env.PORT || 4000);
 const ORIGINS = (process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',').map(x=>x.trim()).filter(Boolean);
 const ORIGIN = ORIGINS[0] || 'http://localhost:5173';
-const API_PUBLIC_ORIGIN = process.env.API_PUBLIC_ORIGIN || `http://localhost:${PORT}`;
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET
+});
+const PROPERTY_IMAGE_FOLDER = process.env.CLOUDINARY_PROPERTY_FOLDER || 'sham-haven/properties';
 const JWT_SECRET = process.env.JWT_SECRET || '';
 if (JWT_SECRET.length < 32) throw new Error('JWT_SECRET must be at least 32 characters.');
 const uploadDir = path.resolve(process.env.UPLOAD_DIR || './uploads-private');
 const propertyImageDir = path.resolve(process.env.PROPERTY_IMAGE_DIR || './uploads-property');
 fs.mkdirSync(uploadDir, { recursive: true });
+// Keep serving older property photos that were stored locally before Cloudinary.
 fs.mkdirSync(propertyImageDir, { recursive: true });
-fs.mkdirSync(propertyImageDir, { recursive: true });
-const imageStorage = multer.diskStorage({
-  destination: (_req, _file, cb) => cb(null, propertyImageDir),
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    cb(null, `${crypto.randomUUID()}${ext}`);
-  }
-});
 // Public listing photos must be loadable by the separate frontend origin.
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use('/media/properties', express.static(propertyImageDir, { fallthrough: false, maxAge: '7d', immutable: true }));
@@ -122,6 +121,40 @@ async function validFileSignature(file: Express.Multer.File): Promise<boolean> {
   } finally { await handle.close(); }
 }
 
+function validPropertyImageBuffer(file: Express.Multer.File): boolean {
+  const b = file.buffer;
+  if (!b || b.length < 12) return false;
+  if (file.mimetype === 'image/jpeg') return b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+  if (file.mimetype === 'image/png') return b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  if (file.mimetype === 'image/webp') return b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP';
+  return false;
+}
+
+function uploadPropertyImage(buffer: Buffer): Promise<{ secure_url: string; public_id: string }> {
+  if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return Promise.reject(new Error('Cloudinary storage is not configured. Add the Cloudinary environment variables to the server.'));
+  }
+
+  return new Promise((resolve, reject) => {
+    const upload = cloudinary.uploader.upload_stream(
+      {
+        folder: PROPERTY_IMAGE_FOLDER,
+        resource_type: 'image',
+        allowed_formats: ['jpg', 'jpeg', 'png', 'webp'],
+        transformation: [{ quality: 'auto', fetch_format: 'auto' }]
+      },
+      (error, result) => {
+        if (error || !result) {
+          reject(error || new Error('Cloudinary did not return an uploaded image.'));
+          return;
+        }
+        resolve({ secure_url: result.secure_url, public_id: result.public_id });
+      }
+    );
+    upload.end(buffer);
+  });
+}
+
 const certStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadDir),
   filename: (_req, _file, cb) => cb(null, crypto.randomUUID())
@@ -137,7 +170,7 @@ const certUpload = multer({
 });
 
 const propertyImageUpload = multer({
-  storage: imageStorage,
+  storage: multer.memoryStorage(),
   limits: { fileSize: 8 * 1024 * 1024, files: 12 },
   fileFilter: (_req, file, cb) => {
     const ok = ['image/jpeg', 'image/png', 'image/webp'].includes(file.mimetype);
@@ -194,13 +227,31 @@ app.post('/api/agent/listings/:id/images',auth,allow(Role.AGENT),propertyImageUp
   if(listing.status!==ListingStatus.PENDING_REVIEW && listing.status!==ListingStatus.DRAFT) return res.status(409).json({error:'Photos can only be added before a listing is approved. Submit an update request to change a published listing.'});
   const files=(req.files||[]) as Express.Multer.File[];
   if(!files.length)return res.status(400).json({error:'Choose at least one image.'});
-  for(const file of files){if(!(await validFileSignature(file))){await Promise.all(files.map(f=>fs.promises.unlink(f.path).catch(()=>{})));return res.status(400).json({error:'One of the uploaded images does not match its file type.'});}}
+  if(!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    return res.status(503).json({error:'Property image storage is not configured. Please contact support.'});
+  }
   if(listing.images.length+files.length>12)return res.status(400).json({error:'A property can have a maximum of 12 images.'});
-  const urls=files.map(f=>`${API_PUBLIC_ORIGIN}/media/properties/${path.basename(f.path)}`);
-  const images=[...listing.images,...urls];
-  const updated=await prisma.property.update({where:{id:listing.id},data:{images,coverImageUrl:listing.coverImageUrl||images[0]}});
-  await prisma.auditLog.create({data:{actorId:req.user!.id,action:'PROPERTY_IMAGES_UPLOADED',targetType:'Property',targetId:listing.id,metadata:{count:files.length}}});
-  res.status(201).json({images:updated.images,coverImageUrl:updated.coverImageUrl});
+  for(const file of files){
+    if(!validPropertyImageBuffer(file))return res.status(400).json({error:'One of the uploaded images does not match its file type.'});
+  }
+
+  const uploaded: {secure_url:string;public_id:string}[]=[];
+  let databaseUpdated=false;
+  try {
+    for(const file of files) uploaded.push(await uploadPropertyImage(file.buffer));
+    const urls=uploaded.map(image=>image.secure_url);
+    const images=[...listing.images,...urls];
+    const updated=await prisma.property.update({where:{id:listing.id},data:{images,coverImageUrl:listing.coverImageUrl||images[0]}});
+    databaseUpdated=true;
+    await prisma.auditLog.create({data:{actorId:req.user!.id,action:'PROPERTY_IMAGES_UPLOADED',targetType:'Property',targetId:listing.id,metadata:{count:files.length,storage:'cloudinary'}}});
+    return res.status(201).json({images:updated.images,coverImageUrl:updated.coverImageUrl});
+  } catch(error) {
+    // If the database was not updated, remove any Cloudinary assets created by this request.
+    if(!databaseUpdated) {
+      await Promise.all(uploaded.map(image=>cloudinary.uploader.destroy(image.public_id).catch(()=>null)));
+    }
+    throw error;
+  }
 }));
 app.get('/api/admin/listings/review',auth,allow(Role.ADMIN),asyncRoute(async(_req,res)=>{
   const rows=await prisma.property.findMany({where:{status:ListingStatus.PENDING_REVIEW},include:{owner:{select:{id:true,name:true,email:true,phone:true,agentProfile:{select:{verificationStatus:true,agencyName:true}}}}},orderBy:{createdAt:'asc'}});
@@ -347,8 +398,9 @@ app.post('/api/admin/reports/:id/conversation/access',auth,allow(Role.ADMIN),req
   await prisma.auditLog.create({data:{actorId:req.user!.id,action:'ADMIN_ACCESSED_REPORTED_CONVERSATION',targetType:'Conversation',targetId:report.conversation.id,metadata:{reportId:report.id,reason}}});
   const messages=await prisma.message.findMany({where:{conversationId:report.conversation.id},include:{sender:{select:{id:true,name:true,email:true}}},orderBy:{createdAt:'asc'},take:1000});res.json({conversation:report.conversation,messages});
 }));
-app.get('/api/admin/audit-logs',auth,allow(Role.ADMIN),requireAdminLevel(AdminLevel.ADMIN),asyncRoute(async(req,res)=>{
+app.get('/api/admin/audit-logs',auth,allow(Role.ADMIN),requireAdminLevel(AdminLevel.ADMIN),asyncRoute(async(_req,res)=>{
   const rows=await prisma.auditLog.findMany({orderBy:{createdAt:'desc'},take:300});
+  res.json(rows);
 }));
 
 app.post('/api/reports',auth,asyncRoute(async(req,res)=>{
