@@ -1,0 +1,18 @@
+SHAM HAVEN — MOBILE MARKETPLACE UPDATE
+
+Base: sham-haven-modern-marketplace.zip (Library, 24 Nov 2026)
+
+Changes in this build:
+- Mobile property discovery now uses a responsive two-column grid.
+- Property cards have compact mobile image sizing, tighter spacing, clamped titles, and smaller spec labels.
+- Odd final cards remain visible instead of being hidden.
+- Mobile bottom navigation respects the device safe-area inset and the page reserves enough space beneath content.
+
+Important scope:
+- This archive is a frontend source patch, not the full Sham Haven repository.
+- The source ZIP does not include package.json, lockfile, Vite config, backend source, or node_modules.
+- Backend authorization for /customer/favorites and /conversations is not changed or verified here. Agents/admins may still be blocked if the live API restricts those routes to CUSTOMER.
+- No deployment or GitHub push was performed.
+
+Apply:
+Extract into C:\Users\SAMWRITE\sham-haven\client and allow src/styles.css to overwrite the existing file. Other files are included unchanged for a complete source snapshot of this frontend patch.

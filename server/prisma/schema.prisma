@@ -22,6 +22,61 @@ enum VerificationStatus {
   REVOKED
 }
 
+enum AgentVerificationLevel {
+  LEVEL_1
+  LEVEL_2
+  LEVEL_3
+}
+
+enum AgentDocumentType {
+  NIN_DOCUMENT
+  NIN_SELFIE
+  VIDEO_SELFIE
+  ADDRESS_PROOF
+  CAC_CERTIFICATE
+  DEAL_PROOF_ONE
+  DEAL_PROOF_TWO
+  LANDLORD_REFERENCE
+  OFFICE_PHOTO
+  OTHER_SUPPORTING
+}
+
+enum AgentDocumentStatus {
+  UPLOADED
+  APPROVED
+  REJECTED
+  REUPLOAD_REQUIRED
+}
+
+enum AgentPrivateStorageProvider {
+  LOCAL_PRIVATE
+  CLOUDINARY_PRIVATE
+}
+
+enum AgentReviewDecision {
+  APPROVED
+  REJECTED
+  NEEDS_CHANGES
+  REVOKED
+}
+
+enum AgentContactChannel {
+  EMAIL
+  PHONE
+}
+
+enum AgentConsentType {
+  TERMS_OF_SERVICE
+  PRIVACY_POLICY
+}
+
+enum AgentTrustEvidenceType {
+  PREVIOUS_DEAL
+  LANDLORD_REFERENCE
+  OFFICE_ADDRESS
+  OFFICE_PHOTO
+}
+
 enum AgentAccountStatus {
   ACTIVE
   SUSPENDED
@@ -118,11 +173,14 @@ model User {
   sentMessages Message[] @relation("MessageSender")
   filedReports Report[] @relation("ReportReporter")
   assignedReports Report[] @relation("ReportAssignee")
+  agentVerificationReviews AgentVerificationReview[] @relation("AgentVerificationReviewer")
 }
 
 model AgentProfile {
   id                      String             @id @default(cuid())
   userId                  String             @unique
+  createdAt               DateTime           @default(now())
+  updatedAt               DateTime           @updatedAt
   agencyName              String?
   registrationNumber      String?
   certificatePath         String?
@@ -132,7 +190,140 @@ model AgentProfile {
   submittedAt             DateTime?
   reviewedAt              DateTime?
   reviewedById            String?
+
+  // Three-level agent verification. The legacy verificationStatus remains
+  // temporarily for compatibility with existing publishing and admin flows.
+  level1Status            VerificationStatus @default(NOT_SUBMITTED)
+  level2Status            VerificationStatus @default(NOT_SUBMITTED)
+  level3Status            VerificationStatus @default(NOT_SUBMITTED)
+
+  // Level 1 identity and operating profile.
+  legalName               String?
+  operatingState          String?
+  operatingCity           String?
+  profilePhotoUrl         String?
+  phoneVerifiedAt         DateTime?
+  emailVerifiedAt         DateTime?
+  termsAcceptedAt         DateTime?
+  termsVersion            String?
+  privacyAcceptedAt       DateTime?
+  privacyVersion          String?
+
+  // NIN must be encrypted by the application before being written here.
+  // Never store a plaintext NIN or return ninEncrypted through an API.
+  ninEncrypted            String?
+  ninLast4                String?
+  ninLookupHash           String?            @unique
+  bankAccountHolderName   String?
+
+  // Level 2 agency and guarantor information.
+  isRegisteredCompany     Boolean            @default(false)
+  guarantorName            String?
+  guarantorPhone           String?
+  guarantorRelationship    String?
+  level2SubmittedAt        DateTime?
+  level3SubmittedAt        DateTime?
+  trustedAt                DateTime?
+
   user                    User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  documents               AgentVerificationDocument[]
+  reviews                 AgentVerificationReview[]
+  trustEvidence           AgentTrustEvidence[]
+  contactVerifications    AgentContactVerification[]
+  consents                AgentConsent[]
+
+  @@index([level1Status, level2Status, level3Status])
+}
+
+model AgentVerificationDocument {
+  id                String              @id @default(cuid())
+  profileId         String
+  level             AgentVerificationLevel
+  type              AgentDocumentType
+  status            AgentDocumentStatus @default(UPLOADED)
+  storageProvider   AgentPrivateStorageProvider
+  storageKey        String              @unique
+  originalName      String
+  mimeType          String
+  sizeBytes         Int
+  checksumSha256    String?
+  reviewNote        String?
+  uploadedAt        DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+
+  profile           AgentProfile        @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  trustEvidence     AgentTrustEvidence?
+
+  @@index([profileId, level, status])
+  @@index([profileId, type])
+}
+
+model AgentVerificationReview {
+  id          String                @id @default(cuid())
+  profileId   String
+  reviewerId  String
+  level       AgentVerificationLevel
+  decision    AgentReviewDecision
+  note        String
+  createdAt   DateTime              @default(now())
+
+  profile     AgentProfile          @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  reviewer    User                  @relation("AgentVerificationReviewer", fields: [reviewerId], references: [id], onDelete: Restrict)
+
+  @@index([profileId, level, createdAt])
+  @@index([reviewerId, createdAt])
+}
+
+model AgentContactVerification {
+  id          String              @id @default(cuid())
+  profileId   String
+  channel     AgentContactChannel
+  destination String
+  codeHash    String
+  attempts    Int                 @default(0)
+  expiresAt   DateTime
+  verifiedAt  DateTime?
+  createdAt   DateTime            @default(now())
+
+  profile     AgentProfile        @relation(fields: [profileId], references: [id], onDelete: Cascade)
+
+  @@index([profileId, channel, expiresAt])
+  @@index([profileId, channel, codeHash])
+}
+
+model AgentConsent {
+  id          String           @id @default(cuid())
+  profileId   String
+  type        AgentConsentType
+  version     String
+  acceptedAt  DateTime         @default(now())
+  ipAddress   String?
+  userAgent   String?
+
+  profile     AgentProfile    @relation(fields: [profileId], references: [id], onDelete: Cascade)
+
+  @@index([profileId, type, acceptedAt])
+}
+
+model AgentTrustEvidence {
+  id              String                  @id @default(cuid())
+  profileId       String
+  type            AgentTrustEvidenceType
+  title           String
+  details         String?
+  contactName     String?
+  contactPhone    String?
+  relationship    String?
+  propertyLocation String?
+  transactionDate DateTime?
+  documentId      String?                 @unique
+  createdAt       DateTime                @default(now())
+  updatedAt       DateTime                @updatedAt
+
+  profile         AgentProfile            @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  document        AgentVerificationDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@index([profileId, type])
 }
 
 model Property {
@@ -204,7 +395,6 @@ model Favorite {
   @@index([userId, createdAt])
 }
 
-
 model Subscription {
   id        String             @id @default(cuid())
   userId    String
@@ -236,7 +426,6 @@ model Payment {
 
   @@index([userId, createdAt])
 }
-
 
 model Conversation {
   id         String   @id @default(cuid())

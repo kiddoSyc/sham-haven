@@ -91,3 +91,19 @@ html{scroll-padding-top:88px}body{background:#f5f7fa;color:#17212b}.app-shell{ba
   .property-specs{gap:5px;font-size:8px}
   .property-bottom strong{font-size:11px}
 }
+
+/* Agent registration legal acknowledgements */
+.agent-legal-consent{display:grid;gap:10px;padding:14px;border:1px solid #dce6e8;border-radius:12px;background:#f6faf9}.legal-intro{margin:0;color:#526675;font-size:11px;line-height:1.6}.legal-document{border:1px solid #dce5e8;border-radius:9px;background:#fff;overflow:hidden}.legal-document summary{padding:12px 13px;color:#087e70;font-size:12px;font-weight:700;cursor:pointer;list-style-position:inside}.legal-copy{padding:0 13px 13px;color:#526170;font-size:11px;line-height:1.65}.legal-copy h3{font-size:14px;color:#172b38;margin:5px 0 10px}.legal-copy p{margin:8px 0}.legal-draft-note{padding:9px;background:#fff7e8;border-left:3px solid #d89a43;color:#80551c!important}.legal-check{display:flex!important;grid-template-columns:17px 1fr!important;align-items:start;gap:9px!important;color:#334b59!important;font-size:11px!important;line-height:1.55}.legal-check input{width:16px!important;height:16px;margin:1px 0 0;accent-color:#087e70}.legal-version{margin:0;color:#87949c;font-size:9px}
+
+/* Three-level agent verification */
+.agent-verification-center{max-height:72vh;overflow:auto;padding-right:4px}
+.verification-level-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 0 8px;border-top:1px solid rgba(190,160,110,.22);margin-top:8px}
+.verification-checks{display:flex;flex-wrap:wrap;gap:14px;font-size:13px;color:var(--muted,#9b9b9b)}
+.verification-checks span{display:inline-flex;align-items:center;gap:6px}
+.verification-checks svg{width:15px;height:15px}
+.agent-verification-center h4{margin:12px 0 0;color:var(--text,#f3f0e9);font-size:14px}
+.agent-verification-center .modal-help{line-height:1.6}
+.agent-verification-center .file-label{margin-top:8px}
+.agent-verification-center .checkline{display:flex;align-items:center;gap:9px}
+.agent-verification-center .checkline input{width:auto}
+.trusted-agent-badge{border-color:rgba(214,174,82,.5)!important;color:#d8b56a!important}
