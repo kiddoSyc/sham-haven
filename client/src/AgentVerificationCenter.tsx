@@ -59,7 +59,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const [photo, setPhoto] = useState<File | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [faceVideo, setFaceVideo] = useState<File | null>(null);
   const [recording, setRecording] = useState(false);
   const [capturePrompt, setCapturePrompt] = useState('Ready to begin');
@@ -133,10 +133,12 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       setError('');
       setFaceVideo(null);
       clearCaptureTimers();
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false
       });
+
       cameraStream.current = stream;
 
       if (videoRef.current) {
@@ -147,24 +149,30 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
         ? 'video/webm;codecs=vp8'
         : 'video/webm';
+
       const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 650000 });
       const chunks: BlobPart[] = [];
       recorderRef.current = recorder;
+
       recorder.ondataavailable = event => {
         if (event.data.size) chunks.push(event.data);
       };
+
       recorder.onstop = () => {
         clearCaptureTimers();
         const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+
         if (blob.size) {
           setFaceVideo(new File([blob], 'guided-face-verification.webm', { type: blob.type }));
         }
+
         stream.getTracks().forEach(track => track.stop());
         cameraStream.current = null;
         recorderRef.current = null;
         setRecording(false);
         setCapturePrompt('Capture complete. Review the video status below.');
       };
+
       recorder.onerror = () => {
         clearCaptureTimers();
         stream.getTracks().forEach(track => track.stop());
@@ -177,6 +185,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       recorder.start(250);
       setRecording(true);
       setCapturePrompt('Look straight at the camera');
+
       captureTimers.current = [
         window.setTimeout(() => setCapturePrompt('Slowly turn your head to the left'), 3000),
         window.setTimeout(() => setCapturePrompt('Slowly turn your head to the right'), 6000),
@@ -196,20 +205,26 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
   useEffect(() => () => {
     clearCaptureTimers();
-   const recorder = recorderRef.current;
+    const recorder = recorderRef.current;
 
-if (recorder && recorder.state !== 'inactive') {
-  recorder.onstop = null;
-  recorder.stop();
-}
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.onstop = null;
+      recorder.stop();
+    }
+
     cameraStream.current?.getTracks().forEach(track => track.stop());
   }, []);
 
   async function uploadPhoto() {
-    if (!photo) throw new Error('Choose a profile photo first.');
+    const selectedPhoto = photoInputRef.current?.files?.[0];
+
+    if (!selectedPhoto) {
+      setError('Choose a profile photo first.');
+      return;
+    }
 
     const fd = new FormData();
-    fd.append('profilePhoto', photo);
+    fd.append('profilePhoto', selectedPhoto);
 
     if (await run(() =>
       api('/agent/verification/profile-photo', {
@@ -217,7 +232,9 @@ if (recorder && recorder.state !== 'inactive') {
         body: fd
       })
     )) {
-      setPhoto(null);
+      if (photoInputRef.current) {
+        photoInputRef.current.value = '';
+      }
     }
   }
 
@@ -378,16 +395,16 @@ if (recorder && recorder.state !== 'inactive') {
       <label>
         Clear profile photo
         <input
+          ref={photoInputRef}
           type="file"
           accept="image/jpeg,image/png,image/webp"
-          onChange={e => setPhoto(e.target.files?.[0] || null)}
         />
       </label>
 
       <button
         type="button"
         className="text-btn"
-        disabled={busy || !photo}
+        disabled={busy}
         onClick={() => void uploadPhoto()}
       >
         Upload profile photo
@@ -455,7 +472,7 @@ if (recorder && recorder.state !== 'inactive') {
 
       {(status?.documents ?? []).length > 0 && (
         <div className="application-meta">
-          {(status?.documents ?? []).map((doc) => (
+          {(status?.documents ?? []).map(doc => (
             <span key={doc.id}>
               <b>{pretty(doc.type)}</b>
               {pretty(doc.status)}
@@ -514,6 +531,7 @@ if (recorder && recorder.state !== 'inactive') {
           </label>
 
           {fileField('ninDocument', 'Upload your NIN document', 'application/pdf,image/jpeg,image/png,image/webp')}
+
           <div className="guided-face-capture">
             <b>Guided face video · one short recording</b>
             <p className="modal-help">
@@ -521,6 +539,7 @@ if (recorder && recorder.state !== 'inactive') {
               The 12-second video is supporting evidence only; an administrator will manually
               compare it with your NIN document. No automated face recognition is used.
             </p>
+
             <video
               ref={videoRef}
               autoPlay
@@ -528,7 +547,9 @@ if (recorder && recorder.state !== 'inactive') {
               playsInline
               style={{ width: '100%', maxWidth: 360, aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 12, background: '#111' }}
             />
+
             <p className="modal-help" role="status">{capturePrompt}</p>
+
             {recording ? (
               <span className="status-pill pending">Recording · follow the prompts</span>
             ) : (
@@ -536,12 +557,14 @@ if (recorder && recorder.state !== 'inactive') {
                 {faceVideo ? 'Record video again' : 'Start guided face video'}
               </button>
             )}
+
             {faceVideo && (
               <p className="modal-help">
                 Video captured ({Math.ceil(faceVideo.size / 1024)} KB). It will be uploaded privately with your application.
               </p>
             )}
           </div>
+
           {fileField('addressProof', 'Proof of residential address', 'application/pdf,image/jpeg,image/png,image/webp')}
 
           {company && fileField('cacCertificate', 'CAC certificate', 'application/pdf,image/jpeg,image/png,image/webp')}
