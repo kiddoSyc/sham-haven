@@ -1,6 +1,6 @@
 
-import { useEffect, useState, FormEvent } from 'react';
-import { CheckCircle2, Clock3, LockKeyhole, UploadCloud } from 'lucide-react';
+import { useEffect, useRef, useState, FormEvent } from 'react';
+import { LockKeyhole, UploadCloud } from 'lucide-react';
 
 const API = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
 
@@ -45,9 +45,6 @@ type Status = {
     operatingState?: string | null;
     operatingCity?: string | null;
     profilePhotoUrl?: string | null;
-    phoneVerified: boolean;
-    emailVerified: boolean;
-    ninLast4?: string | null;
     reviewNote?: string | null;
   };
 };
@@ -62,9 +59,14 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const [phone, setPhone] = useState('+234');
-  const [phoneCode, setPhoneCode] = useState('');
   const [photo, setPhoto] = useState<File | null>(null);
+  const [faceVideo, setFaceVideo] = useState<File | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [capturePrompt, setCapturePrompt] = useState('Ready to begin');
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraStream = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const captureTimers = useRef<number[]>([]);
 
   const [level1, setLevel1] = useState({
     legalName: '',
@@ -87,7 +89,6 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         operatingCity: old.operatingCity || data.profile.operatingCity || ''
       }));
 
-      setPhone(data.profile.phone || '+234');
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -117,39 +118,92 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
     }
   }
 
-  async function requestCode(channel: 'email' | 'phone') {
-    await run(() =>
-      api(`/agent/verification/otp/${channel}/request`, {
-        method: 'POST'
-      })
-    );
+  function clearCaptureTimers() {
+    captureTimers.current.forEach(timer => window.clearTimeout(timer));
+    captureTimers.current = [];
   }
 
-  async function confirmPhoneCode(code: string) {
-    const success = await run(() =>
-      api('/agent/verification/otp/phone/confirm', {
-        method: 'POST',
-        body: JSON.stringify({ code })
-      })
-    );
+  async function startFaceCapture() {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setError('This browser does not support camera video capture. Use an up-to-date browser over HTTPS.');
+      return;
+    }
 
-    if (success) setPhoneCode('');
-  }
-
-  async function updatePhone() {
-    await run(async () => {
-      const result = await api('/agent/verification/phone', {
-        method: 'PUT',
-        body: JSON.stringify({ phone })
+    try {
+      setError('');
+      setFaceVideo(null);
+      clearCaptureTimers();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
       });
+      cameraStream.current = stream;
 
-      await api('/agent/verification/otp/phone/request', {
-        method: 'POST'
-      });
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
 
-      return result;
-    });
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+        ? 'video/webm;codecs=vp8'
+        : 'video/webm';
+      const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 650000 });
+      const chunks: BlobPart[] = [];
+      recorderRef.current = recorder;
+      recorder.ondataavailable = event => {
+        if (event.data.size) chunks.push(event.data);
+      };
+      recorder.onstop = () => {
+        clearCaptureTimers();
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
+        if (blob.size) {
+          setFaceVideo(new File([blob], 'guided-face-verification.webm', { type: blob.type }));
+        }
+        stream.getTracks().forEach(track => track.stop());
+        cameraStream.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+        setCapturePrompt('Capture complete. Review the video status below.');
+      };
+      recorder.onerror = () => {
+        clearCaptureTimers();
+        stream.getTracks().forEach(track => track.stop());
+        cameraStream.current = null;
+        recorderRef.current = null;
+        setRecording(false);
+        setError('The camera recording failed. Please try again.');
+      };
+
+      recorder.start(250);
+      setRecording(true);
+      setCapturePrompt('Look straight at the camera');
+      captureTimers.current = [
+        window.setTimeout(() => setCapturePrompt('Slowly turn your head to the left'), 3000),
+        window.setTimeout(() => setCapturePrompt('Slowly turn your head to the right'), 6000),
+        window.setTimeout(() => setCapturePrompt('Gently shake your head, then open your mouth'), 9000),
+        window.setTimeout(() => {
+          setCapturePrompt('Keep looking at the camera');
+          if (recorder.state !== 'inactive') recorder.stop();
+        }, 12000)
+      ];
+    } catch (e) {
+      cameraStream.current?.getTracks().forEach(track => track.stop());
+      cameraStream.current = null;
+      setRecording(false);
+      setError((e as Error).message || 'Camera access failed. Allow camera permission and try again.');
+    }
   }
+
+  useEffect(() => () => {
+    clearCaptureTimers();
+   const recorder = recorderRef.current;
+
+if (recorder && recorder.state !== 'inactive') {
+  recorder.onstop = null;
+  recorder.stop();
+}
+    cameraStream.current?.getTracks().forEach(track => track.stop());
+  }, []);
 
   async function uploadPhoto() {
     if (!photo) throw new Error('Choose a profile photo first.');
@@ -181,15 +235,21 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   async function submitLevel2(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
+    if (!faceVideo) {
+      setError('Complete the guided face video capture before submitting Level 2.');
+      return;
+    }
+
     const fd = new FormData(e.currentTarget);
     fd.set('isRegisteredCompany', String(company));
+    fd.append('videoSelfie', faceVideo);
 
-    await run(() =>
+    if (await run(() =>
       api('/agent/verification/level-2', {
         method: 'POST',
         body: fd
       })
-    );
+    )) setFaceVideo(null);
   }
 
   async function submitLevel3(e: FormEvent<HTMLFormElement>) {
@@ -246,7 +306,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       <UploadCloud />
       {label}
       <input type="file" name={name} accept={accept} required={required} />
-      <small>Private upload · Maximum 20MB</small>
+      <small>Private upload · Maximum 9MB</small>
     </label>
   );
 
@@ -275,9 +335,9 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   return (
     <div className="stack-form agent-verification-center">
       <p className="modal-help">
-        Sham Haven verifies agents in three stages. Email is confirmed through a one-time link;
-        phone is confirmed by SMS code. Documents submitted for Levels 2 and 3 are encrypted
-        before private storage and are visible only to authorized reviewers.
+        Sham Haven verifies agents in three stages. Your email and phone are collected as contact
+        details; OTP verification is not required. Level 2 and Level 3 evidence is encrypted for
+        private storage and can only be accessed by authorized reviewers.
       </p>
 
       {error && <p className="dash-notice" role="alert">{error}</p>}
@@ -307,80 +367,13 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       </div>
 
       <div className="verification-checks">
-        <span>
-          {status?.profile.emailVerified ? <CheckCircle2 /> : <Clock3 />}
-          Email {status?.profile.emailVerified ? 'verified' : 'not verified'} · {status?.profile.email || ''}
-        </span>
-
-        <span>
-          {status?.profile.phoneVerified ? <CheckCircle2 /> : <Clock3 />}
-          Phone {status?.profile.phoneVerified ? 'verified' : 'not verified'}
-        </span>
+        <span>Email · {status?.profile.email || 'Not provided'}</span>
+        <span>Phone · {status?.profile.phone || 'Not provided'}</span>
       </div>
 
-      <div className="form-row">
-        <button
-          type="button"
-          className="gold-btn"
-          disabled={busy || status?.profile.emailVerified}
-          onClick={() => void requestCode('email')}
-        >
-          Send email verification link
-        </button>
-
-        <button
-          type="button"
-          className="gold-btn"
-          disabled={busy || status?.profile.phoneVerified}
-          onClick={() => void requestCode('phone')}
-        >
-          {status?.profile.phoneVerified ? 'Phone verified' : 'Send phone code'}
-        </button>
-
-        <button type="button" className="text-btn" disabled={busy} onClick={() => void refresh()}>
-          Refresh status
-        </button>
-      </div>
-
-      <label>
-        Phone number in international format
-        <input
-          value={phone}
-          onChange={e => setPhone(e.target.value)}
-          placeholder="+2348012345678"
-        />
-      </label>
-
-      <button
-        type="button"
-        className="text-btn"
-        disabled={busy || !/^\+[1-9]\d{7,14}$/.test(phone)}
-        onClick={() => void updatePhone()}
-      >
-        Update number and send SMS code
+      <button type="button" className="text-btn" disabled={busy} onClick={() => void refresh()}>
+        Refresh contact details
       </button>
-
-      <div className="form-row">
-        <label>
-          Phone code
-          <input
-            value={phoneCode}
-            onChange={e => setPhoneCode(e.target.value)}
-            inputMode="numeric"
-            maxLength={6}
-            placeholder="6-digit code"
-          />
-        </label>
-
-        <button
-          type="button"
-          className="text-btn"
-          disabled={busy || phoneCode.length !== 6}
-          onClick={() => void confirmPhoneCode(phoneCode)}
-        >
-          Verify phone
-        </button>
-      </div>
 
       <label>
         Clear profile photo
@@ -451,8 +444,6 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
             className="gold-btn full"
             disabled={
               busy ||
-              !status?.profile.emailVerified ||
-              !status?.profile.phoneVerified ||
               !status?.profile.profilePhotoUrl ||
               ['PENDING', 'UNDER_REVIEW'].includes(status?.levels.level1 || '')
             }
@@ -479,10 +470,6 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         {state(status?.levels.level2)}
       </div>
 
-      {status?.profile.ninLast4 && (
-        <p className="modal-help">NIN on file: ••••••• {status.profile.ninLast4}</p>
-      )}
-
       {status?.levels.level1 === 'APPROVED' && status?.levels.level2 === 'APPROVED' ? (
         <p className="modal-help">
           Level 2 identity verification is approved. Contact support if your NIN or identity
@@ -491,11 +478,6 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       ) : status?.levels.level1 === 'APPROVED' &&
         !['PENDING', 'UNDER_REVIEW'].includes(status?.levels.level2 || '') ? (
         <form onSubmit={submitLevel2}>
-          <label>
-            NIN (11 digits)
-            <input name="nin" required pattern="[0-9]{11}" inputMode="numeric" maxLength={11} />
-          </label>
-
           <label>
             Bank account holder name
             <input name="bankAccountHolderName" required minLength={3} />
@@ -531,14 +513,40 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
             I am registering an agency/company
           </label>
 
-          {fileField('ninDocument', 'NIN slip or NIN document', 'application/pdf,image/jpeg,image/png,image/webp')}
-          {fileField('ninSelfie', 'Selfie holding your NIN', 'image/jpeg,image/png,image/webp')}
-          {fileField('videoSelfie', '10-second video selfie', 'video/mp4,video/webm')}
+          {fileField('ninDocument', 'Upload your NIN document', 'application/pdf,image/jpeg,image/png,image/webp')}
+          <div className="guided-face-capture">
+            <b>Guided face video · one short recording</b>
+            <p className="modal-help">
+              Allow camera access, keep your face clearly visible, and follow each instruction.
+              The 12-second video is supporting evidence only; an administrator will manually
+              compare it with your NIN document. No automated face recognition is used.
+            </p>
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              style={{ width: '100%', maxWidth: 360, aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 12, background: '#111' }}
+            />
+            <p className="modal-help" role="status">{capturePrompt}</p>
+            {recording ? (
+              <span className="status-pill pending">Recording · follow the prompts</span>
+            ) : (
+              <button type="button" className="gold-btn" disabled={busy} onClick={() => void startFaceCapture()}>
+                {faceVideo ? 'Record video again' : 'Start guided face video'}
+              </button>
+            )}
+            {faceVideo && (
+              <p className="modal-help">
+                Video captured ({Math.ceil(faceVideo.size / 1024)} KB). It will be uploaded privately with your application.
+              </p>
+            )}
+          </div>
           {fileField('addressProof', 'Proof of residential address', 'application/pdf,image/jpeg,image/png,image/webp')}
 
           {company && fileField('cacCertificate', 'CAC certificate', 'application/pdf,image/jpeg,image/png,image/webp')}
 
-          <button className="gold-btn full" disabled={busy}>
+          <button className="gold-btn full" disabled={busy || recording || !faceVideo}>
             Submit Level 2 documents
           </button>
         </form>
