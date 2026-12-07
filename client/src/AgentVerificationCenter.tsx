@@ -71,6 +71,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
   const [selectedFiles, setSelectedFiles] = useState<Record<string, UploadState>>({});
   const [level2Uploads, setLevel2Uploads] = useState<Record<string, Level2UploadState>>({});
+  const [profilePhotoUpload, setProfilePhotoUpload] = useState<Level2UploadState | null>(null);
   const [faceVideo, setFaceVideo] = useState<File | null>(null);
   const [recording, setRecording] = useState(false);
   const [capturePrompt, setCapturePrompt] = useState('Ready to begin');
@@ -239,14 +240,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
     });
   }
 
-  async function uploadPhoto() {
-    const selectedPhoto = photoInputRef.current?.files?.[0];
-
-    if (!selectedPhoto) {
-      setError('Choose a profile photo first.');
-      return;
-    }
-
+  async function uploadPhoto(selectedPhoto: File) {
     if (!['image/jpeg', 'image/png', 'image/webp'].includes(selectedPhoto.type)) {
       setError('Use a JPG, PNG or WEBP image.');
       return;
@@ -257,7 +251,18 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       return;
     }
 
-    if (await run(async () => {
+    if (profilePhotoUpload?.status === 'uploading') return;
+
+    setError('');
+    setMessage('');
+    setProfilePhotoUpload({
+      name: selectedPhoto.name,
+      size: selectedPhoto.size,
+      status: 'uploading',
+      progress: 0
+    });
+
+    try {
       const signed = await api('/agent/verification/profile-photo/signature', {
         method: 'POST'
       });
@@ -269,27 +274,64 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       fd.append('public_id', signed.publicId);
       fd.append('signature', signed.signature);
 
-      const uploadResponse = await fetch(
-        `https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`,
-        { method: 'POST', body: fd }
-      );
+      const uploaded: any = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`);
 
-      const uploaded = await uploadResponse.json().catch(() => ({}));
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) {
+            const progress = Math.round((event.loaded / event.total) * 100);
+            setProfilePhotoUpload(old => old ? { ...old, progress } : old);
+          }
+        };
 
-      if (!uploadResponse.ok) {
-        throw new Error(uploaded.error?.message || 'Cloudinary upload failed.');
-      }
+        xhr.onload = () => {
+          let data: any = {};
+          try {
+            data = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            data = {};
+          }
+
+          if (xhr.status < 200 || xhr.status >= 300) {
+            reject(new Error(data.error?.message || 'Cloudinary upload failed.'));
+            return;
+          }
+
+          resolve(data);
+        };
+
+        xhr.onerror = () => reject(new Error('Network error. Check your connection.'));
+        xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+        xhr.send(fd);
+      });
 
       if (uploaded.public_id !== signed.publicId) {
         throw new Error('Cloudinary returned an unexpected profile photo.');
       }
 
-      return api('/agent/verification/profile-photo/save', {
+      const saved = await api('/agent/verification/profile-photo/save', {
         method: 'POST',
         body: JSON.stringify({ publicId: uploaded.public_id })
       });
-    })) {
-      if (photoInputRef.current) photoInputRef.current.value = '';
+
+      setProfilePhotoUpload(old => old ? {
+        ...old,
+        status: 'uploaded',
+        progress: 100
+      } : old);
+
+      setMessage(saved?.message || 'Profile photo uploaded successfully.');
+      await refresh();
+    } catch (e) {
+      const reason = (e as Error).message;
+      setProfilePhotoUpload(old => old ? {
+        ...old,
+        status: 'error',
+        progress: 0,
+        error: reason
+      } : old);
+      setError(reason);
     }
   }
 
@@ -626,14 +668,42 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         Refresh contact details
       </button>
 
-      <label>
-        Clear profile photo
-        <input ref={photoInputRef} type="file" accept="image/jpeg,image/png,image/webp" />
-      </label>
+      <label className="file-label level2-upload-card">
+        <UploadCloud />
+        <span className="level2-upload-title">Profile photo</span>
+        <input
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          disabled={busy || profilePhotoUpload?.status === 'uploading'}
+          onChange={e => {
+            const file = e.target.files?.[0];
+            if (file) void uploadPhoto(file);
+            e.target.value = '';
+          }}
+        />
+        <small>Public profile photo · JPG, PNG or WEBP · Maximum 5MB</small>
 
-      <button type="button" className="text-btn" disabled={busy} onClick={() => void uploadPhoto()}>
-        Upload profile photo
-      </button>
+        {profilePhotoUpload?.status === 'uploading' && (
+          <span className="level2-upload-feedback">
+            Uploading {profilePhotoUpload.name} · {profilePhotoUpload.progress}%
+            <span className="level2-progress-track">
+              <span style={{ width: `${profilePhotoUpload.progress}%` }} />
+            </span>
+          </span>
+        )}
+
+        {profilePhotoUpload?.status === 'uploaded' && (
+          <span className="level2-upload-success">
+            <CheckCircle2 size={16} /> Uploaded successfully · {profilePhotoUpload.name}
+          </span>
+        )}
+
+        {profilePhotoUpload?.status === 'error' && (
+          <span className="level2-upload-error">
+            <AlertCircle size={16} /> {profilePhotoUpload.error} · Select the file again to retry
+          </span>
+        )}
+      </label>
 
       {status?.profile.profilePhotoUrl && (
         <img src={status.profile.profilePhotoUrl} alt="Agent profile"
