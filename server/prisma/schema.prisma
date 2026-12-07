@@ -42,6 +42,7 @@ enum AgentDocumentType {
 }
 
 enum AgentDocumentStatus {
+  DRAFT
   UPLOADED
   APPROVED
   REJECTED

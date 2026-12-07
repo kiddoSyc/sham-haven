@@ -1,6 +1,6 @@
 
 import { useEffect, useRef, useState, FormEvent } from 'react';
-import { LockKeyhole, UploadCloud } from 'lucide-react';
+import { LockKeyhole, UploadCloud, CheckCircle2, AlertCircle } from 'lucide-react';
 
 const API = (import.meta.env.VITE_API_URL || '/api').replace(/\/$/, '');
 
@@ -21,11 +21,7 @@ async function api(path: string, options: RequestInit = {}) {
 }
 
 type Status = {
-  levels: {
-    level1: string;
-    level2: string;
-    level3: string;
-  };
+  levels: { level1: string; level2: string; level3: string };
   documents?: Array<{
     id: string;
     type: string;
@@ -52,6 +48,20 @@ type Status = {
 const pretty = (value: string) =>
   value.replaceAll('_', ' ').toLowerCase().replace(/\b\w/g, x => x.toUpperCase());
 
+type UploadState = {
+  name: string;
+  size: number;
+};
+
+type Level2UploadState = {
+  name: string;
+  size: number;
+  status: 'uploading' | 'uploaded' | 'error';
+  progress: number;
+  documentId?: string;
+  error?: string;
+};
+
 export default function AgentVerificationCenter({ onDone }: { onDone: () => void }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [loading, setLoading] = useState(true);
@@ -59,10 +69,13 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
-  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedFiles, setSelectedFiles] = useState<Record<string, UploadState>>({});
+  const [level2Uploads, setLevel2Uploads] = useState<Record<string, Level2UploadState>>({});
   const [faceVideo, setFaceVideo] = useState<File | null>(null);
   const [recording, setRecording] = useState(false);
   const [capturePrompt, setCapturePrompt] = useState('Ready to begin');
+
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStream = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -78,17 +91,14 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
   async function refresh() {
     setLoading(true);
-
     try {
       const data = await api('/agent/verification/status');
       setStatus(data);
-
       setLevel1(old => ({
         legalName: old.legalName || data.profile.legalName || '',
         operatingState: old.operatingState || data.profile.operatingState || '',
         operatingCity: old.operatingCity || data.profile.operatingCity || ''
       }));
-
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -104,7 +114,6 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
     setBusy(true);
     setError('');
     setMessage('');
-
     try {
       const result = await task();
       setMessage(result?.message || 'Saved successfully.');
@@ -150,7 +159,11 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         ? 'video/webm;codecs=vp8'
         : 'video/webm';
 
-      const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 650000 });
+      const recorder = new MediaRecorder(stream, {
+        mimeType,
+        videoBitsPerSecond: 650000
+      });
+
       const chunks: BlobPart[] = [];
       recorderRef.current = recorder;
 
@@ -163,14 +176,18 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         const blob = new Blob(chunks, { type: recorder.mimeType || 'video/webm' });
 
         if (blob.size) {
-          setFaceVideo(new File([blob], 'guided-face-verification.webm', { type: blob.type }));
+          const file = new File([blob], 'guided-face-verification.webm', {
+            type: blob.type
+          });
+          setFaceVideo(file);
+          void uploadLevel2File('videoSelfie', file);
         }
 
         stream.getTracks().forEach(track => track.stop());
         cameraStream.current = null;
         recorderRef.current = null;
         setRecording(false);
-        setCapturePrompt('Capture complete. Review the video status below.');
+        setCapturePrompt('Capture complete. Your video is ready.');
       };
 
       recorder.onerror = () => {
@@ -206,18 +223,24 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
   useEffect(() => () => {
     clearCaptureTimers();
     const recorder = recorderRef.current;
-
     if (recorder && recorder.state !== 'inactive') {
       recorder.onstop = null;
       recorder.stop();
     }
-
     cameraStream.current?.getTracks().forEach(track => track.stop());
   }, []);
 
+  function trackFile(name: string, file?: File) {
+    setSelectedFiles(old => {
+      const next = { ...old };
+      if (file) next[name] = { name: file.name, size: file.size };
+      else delete next[name];
+      return next;
+    });
+  }
+
   async function uploadPhoto() {
     const selectedPhoto = photoInputRef.current?.files?.[0];
-
     if (!selectedPhoto) {
       setError('Choose a profile photo first.');
       return;
@@ -226,52 +249,177 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
     const fd = new FormData();
     fd.append('profilePhoto', selectedPhoto);
 
-    if (await run(() =>
-      api('/agent/verification/profile-photo', {
-        method: 'POST',
-        body: fd
-      })
-    )) {
-      if (photoInputRef.current) {
-        photoInputRef.current.value = '';
-      }
+    if (await run(() => api('/agent/verification/profile-photo', {
+      method: 'POST',
+      body: fd
+    }))) {
+      if (photoInputRef.current) photoInputRef.current.value = '';
     }
   }
 
   async function submitLevel1(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    await run(() => api('/agent/verification/level-1', {
+      method: 'PUT',
+      body: JSON.stringify(level1)
+    }));
+  }
 
-    await run(() =>
-      api('/agent/verification/level-1', {
-        method: 'PUT',
-        body: JSON.stringify(level1)
-      })
-    );
+  async function uploadLevel2File(field: string, file: File) {
+    const documentTypes: Record<string, string> = {
+      ninDocument: 'NIN_DOCUMENT',
+      videoSelfie: 'VIDEO_SELFIE',
+      addressProof: 'ADDRESS_PROOF',
+      cacCertificate: 'CAC_CERTIFICATE'
+    };
+
+    const documentType = documentTypes[field];
+    if (!documentType) {
+      setError('Unknown document type.');
+      return;
+    }
+
+    setError('');
+    setLevel2Uploads(old => ({
+      ...old,
+      [field]: {
+        name: file.name,
+        size: file.size,
+        status: 'uploading',
+        progress: 0
+      }
+    }));
+
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('type', documentType);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', API + '/agent/verification/level-2/documents');
+        xhr.withCredentials = true;
+
+        xhr.upload.onprogress = event => {
+          if (event.lengthComputable) {
+            const progress = Math.round((event.loaded / event.total) * 100);
+            setLevel2Uploads(old => ({
+              ...old,
+              [field]: { ...old[field], progress }
+            }));
+          }
+        };
+
+        xhr.onload = () => {
+          let data: any = {};
+          try {
+            data = JSON.parse(xhr.responseText || '{}');
+          } catch {
+            data = {};
+          }
+
+          if (xhr.status < 200 || xhr.status >= 300) {
+            reject(new Error(data.error || 'Document upload failed.'));
+            return;
+          }
+
+          const documentId = data.document?.id;
+          if (!documentId) {
+            reject(new Error('Upload completed but no document ID was returned.'));
+            return;
+          }
+
+          setLevel2Uploads(old => ({
+            ...old,
+            [field]: {
+              name: file.name,
+              size: file.size,
+              status: 'uploaded',
+              progress: 100,
+              documentId
+            }
+          }));
+          resolve();
+        };
+
+        xhr.onerror = () => reject(new Error('Network error. Check your connection.'));
+        xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+        xhr.send(fd);
+      });
+    } catch (e) {
+      const reason = (e as Error).message;
+      setLevel2Uploads(old => ({
+        ...old,
+        [field]: {
+          name: file.name,
+          size: file.size,
+          status: 'error',
+          progress: 0,
+          error: reason
+        }
+      }));
+      setError(reason);
+    }
   }
 
   async function submitLevel2(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
-    if (!faceVideo) {
-      setError('Complete the guided face video capture before submitting Level 2.');
+    const requiredFields = ['ninDocument', 'videoSelfie', 'addressProof'];
+    if (company) requiredFields.push('cacCertificate');
+
+    const missing = requiredFields.filter(field => !level2Uploads[field]?.documentId);
+    if (missing.length) {
+      setError('Please upload all required documents successfully before submitting.');
       return;
     }
 
-    const fd = new FormData(e.currentTarget);
-    fd.set('isRegisteredCompany', String(company));
-    fd.append('videoSelfie', faceVideo);
+    if (Object.values(level2Uploads).some(item => item.status === 'uploading')) {
+      setError('Please wait for all document uploads to finish.');
+      return;
+    }
 
-    if (await run(() =>
-      api('/agent/verification/level-2', {
+    const form = new FormData(e.currentTarget);
+
+    const body = {
+      bankAccountHolderName: String(form.get('bankAccountHolderName') || ''),
+      isRegisteredCompany: company,
+      guarantorName: String(form.get('guarantorName') || ''),
+      guarantorPhone: String(form.get('guarantorPhone') || ''),
+      guarantorRelationship: String(form.get('guarantorRelationship') || ''),
+      documentIds: {
+        ninDocument: level2Uploads.ninDocument.documentId,
+        videoSelfie: level2Uploads.videoSelfie.documentId,
+        addressProof: level2Uploads.addressProof.documentId,
+        ...(company ? {
+          cacCertificate: level2Uploads.cacCertificate.documentId
+        } : {})
+      }
+    };
+
+    setBusy(true);
+    setError('');
+    setMessage('');
+
+    try {
+      const result = await api('/agent/verification/level-2', {
         method: 'POST',
-        body: fd
-      })
-    )) setFaceVideo(null);
-  }
+        body: JSON.stringify(body)
+      });
 
+      setMessage(result?.message || 'Level 2 application submitted successfully.');
+      setFaceVideo(null);
+      setLevel2Uploads({});
+      setSelectedFiles({});
+      await refresh();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submitLevel3(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-
     const fd = new FormData(e.currentTarget);
 
     const deals = [
@@ -305,14 +453,58 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       if (file instanceof File && file.size) body.append(k, file);
     });
 
-    await run(() =>
-      api('/agent/verification/level-3', {
-        method: 'POST',
-        body
-      })
-    );
+    await run(() => api('/agent/verification/level-3', {
+      method: 'POST',
+      body
+    }));
   }
 
+  const level2FileField = (
+    name: string,
+    label: string,
+    accept = 'application/pdf,image/jpeg,image/png,image/webp'
+  ) => {
+    const item = level2Uploads[name];
+
+    return (
+      <label className={`file-label level2-upload-card ${item?.status === 'uploaded' ? 'is-uploaded' : ''}`}>
+        <UploadCloud />
+        <span className="level2-upload-title">{label}</span>
+        <input
+          type="file"
+          accept={accept}
+          disabled={busy || item?.status === 'uploading'}
+          onChange={e => {
+            const file = e.target.files?.[0];
+            if (file) void uploadLevel2File(name, file);
+            e.target.value = '';
+          }}
+        />
+        <small>Private encrypted upload · Maximum 9MB</small>
+
+        {item?.status === 'uploading' && (
+          <span className="level2-upload-feedback">
+            Uploading {item.name} · {item.progress}%
+            <span className="level2-progress-track">
+              <span style={{ width: `${item.progress}%` }} />
+            </span>
+          </span>
+        )}
+
+        {item?.status === 'uploaded' && (
+          <span className="level2-upload-success">
+            <CheckCircle2 size={16} /> Uploaded ✓ · {item.name}
+          </span>
+        )}
+
+        {item?.status === 'error' && (
+          <span className="level2-upload-error">
+            <AlertCircle size={16} /> {item.error} · Select the file again to retry
+          </span>
+        )}
+      </label>
+    );
+  };
   const fileField = (
     name: string,
     label: string,
@@ -322,31 +514,39 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
     <label className="file-label">
       <UploadCloud />
       {label}
-      <input type="file" name={name} accept={accept} required={required} />
+      <input
+        type="file"
+        name={name}
+        accept={accept}
+        required={required}
+        disabled={busy}
+        onChange={e => {
+          trackFile(name, e.target.files?.[0]);
+          setError('');
+        }}
+      />
       <small>Private upload · Maximum 9MB</small>
+      {selectedFiles[name] && (
+        <span className="file-selection-status">
+          <CheckCircle2 size={15} />
+          {selectedFiles[name].name} · {Math.ceil(selectedFiles[name].size / 1024)} KB · Ready to upload
+        </span>
+      )}
     </label>
   );
 
   const state = (value?: string) => (
-    <span
-      className={`status-pill ${
-        value === 'APPROVED'
-          ? 'approved'
-          : value === 'REJECTED' || value === 'REVOKED'
-            ? 'rejected'
-            : 'pending'
-      }`}
-    >
+    <span className={`status-pill ${
+      value === 'APPROVED' ? 'approved'
+        : value === 'REJECTED' || value === 'REVOKED' ? 'rejected'
+          : 'pending'
+    }`}>
       {pretty(value || 'NOT_SUBMITTED')}
     </span>
   );
 
   if (loading) {
-    return (
-      <div className="stack-form">
-        <p>Loading your verification record…</p>
-      </div>
-    );
+    return <div className="stack-form"><p>Loading your verification record…</p></div>;
   }
 
   return (
@@ -361,9 +561,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
       {message && <p className="dash-notice" role="status">{message}</p>}
 
       {status?.profile.reviewNote && (
-        <p className="review-note">
-          Latest administrator note: {status.profile.reviewNote}
-        </p>
+        <p className="review-note">Latest administrator note: {status.profile.reviewNote}</p>
       )}
 
       {(status?.reviews ?? []).length > 0 && (
@@ -394,28 +592,16 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
       <label>
         Clear profile photo
-        <input
-          ref={photoInputRef}
-          type="file"
-          accept="image/jpeg,image/png,image/webp"
-        />
+        <input ref={photoInputRef} type="file" accept="image/jpeg,image/png,image/webp" />
       </label>
 
-      <button
-        type="button"
-        className="text-btn"
-        disabled={busy}
-        onClick={() => void uploadPhoto()}
-      >
+      <button type="button" className="text-btn" disabled={busy} onClick={() => void uploadPhoto()}>
         Upload profile photo
       </button>
 
       {status?.profile.profilePhotoUrl && (
-        <img
-          src={status.profile.profilePhotoUrl}
-          alt="Agent profile"
-          style={{ width: 88, height: 88, objectFit: 'cover', borderRadius: 12 }}
-        />
+        <img src={status.profile.profilePhotoUrl} alt="Agent profile"
+          style={{ width: 88, height: 88, objectFit: 'cover', borderRadius: 12 }} />
       )}
 
       {status?.levels.level1 === 'APPROVED' ? (
@@ -429,42 +615,27 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         <form onSubmit={submitLevel1}>
           <label>
             Legal name (must match your NIN)
-            <input
-              required
-              minLength={3}
-              value={level1.legalName}
-              onChange={e => setLevel1({ ...level1, legalName: e.target.value })}
-            />
+            <input required minLength={3} value={level1.legalName}
+              onChange={e => setLevel1({ ...level1, legalName: e.target.value })} />
           </label>
 
           <div className="form-row">
             <label>
               Operating state
-              <input
-                required
-                value={level1.operatingState}
-                onChange={e => setLevel1({ ...level1, operatingState: e.target.value })}
-              />
+              <input required value={level1.operatingState}
+                onChange={e => setLevel1({ ...level1, operatingState: e.target.value })} />
             </label>
-
             <label>
               Operating city
-              <input
-                required
-                value={level1.operatingCity}
-                onChange={e => setLevel1({ ...level1, operatingCity: e.target.value })}
-              />
+              <input required value={level1.operatingCity}
+                onChange={e => setLevel1({ ...level1, operatingCity: e.target.value })} />
             </label>
           </div>
 
-          <button
-            className="gold-btn full"
-            disabled={
-              busy ||
-              !status?.profile.profilePhotoUrl ||
-              ['PENDING', 'UNDER_REVIEW'].includes(status?.levels.level1 || '')
-            }
-          >
+          <button className="gold-btn full" disabled={
+            busy || !status?.profile.profilePhotoUrl ||
+            ['PENDING', 'UNDER_REVIEW'].includes(status?.levels.level1 || '')
+          }>
             Submit Level 1 for review
           </button>
         </form>
@@ -497,7 +668,7 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
         <form onSubmit={submitLevel2}>
           <label>
             Bank account holder name
-            <input name="bankAccountHolderName" required minLength={3} />
+            <input name="bankAccountHolderName" required minLength={3} disabled={busy} />
             <small>
               Must match your approved legal name. We do not collect your bank account number;
               this name comparison does not independently verify bank-account ownership.
@@ -506,31 +677,27 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
           <label>
             Guarantor full name
-            <input name="guarantorName" required />
+            <input name="guarantorName" required disabled={busy} />
           </label>
 
           <div className="form-row">
             <label>
               Guarantor phone
-              <input name="guarantorPhone" required />
+              <input name="guarantorPhone" required disabled={busy} />
             </label>
-
             <label>
               Relationship
-              <input name="guarantorRelationship" required />
+              <input name="guarantorRelationship" required disabled={busy} />
             </label>
           </div>
 
           <label className="checkline">
-            <input
-              type="checkbox"
-              checked={company}
-              onChange={e => setCompany(e.target.checked)}
-            />
+            <input type="checkbox" checked={company} disabled={busy}
+              onChange={e => setCompany(e.target.checked)} />
             I am registering an agency/company
           </label>
 
-          {fileField('ninDocument', 'Upload your NIN document', 'application/pdf,image/jpeg,image/png,image/webp')}
+          {level2FileField('ninDocument', 'Upload your NIN document')}
 
           <div className="guided-face-capture">
             <b>Guided face video · one short recording</b>
@@ -540,37 +707,46 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
               compare it with your NIN document. No automated face recognition is used.
             </p>
 
-            <video
-              ref={videoRef}
-              autoPlay
-              muted
-              playsInline
-              style={{ width: '100%', maxWidth: 360, aspectRatio: '4 / 3', objectFit: 'cover', borderRadius: 12, background: '#111' }}
-            />
+            <video ref={videoRef} autoPlay muted playsInline
+              style={{ width: '100%', maxWidth: 360, aspectRatio: '4 / 3',
+                objectFit: 'cover', borderRadius: 12, background: '#111' }} />
 
             <p className="modal-help" role="status">{capturePrompt}</p>
 
             {recording ? (
               <span className="status-pill pending">Recording · follow the prompts</span>
             ) : (
-              <button type="button" className="gold-btn" disabled={busy} onClick={() => void startFaceCapture()}>
+              <button type="button" className="gold-btn" disabled={busy}
+                onClick={() => void startFaceCapture()}>
                 {faceVideo ? 'Record video again' : 'Start guided face video'}
               </button>
             )}
 
             {faceVideo && (
               <p className="modal-help">
-                Video captured ({Math.ceil(faceVideo.size / 1024)} KB). It will be uploaded privately with your application.
+                <CheckCircle2 size={15} /> Video captured ({Math.ceil(faceVideo.size / 1024)} KB).
+                Uploading automatically when recording finishes.
               </p>
             )}
           </div>
 
-          {fileField('addressProof', 'Proof of residential address', 'application/pdf,image/jpeg,image/png,image/webp')}
+          {level2FileField('addressProof', 'Proof of residential address')}
 
-          {company && fileField('cacCertificate', 'CAC certificate', 'application/pdf,image/jpeg,image/png,image/webp')}
+          {company && level2FileField('cacCertificate', 'CAC certificate')}
 
-          <button className="gold-btn full" disabled={busy || recording || !faceVideo}>
-            Submit Level 2 documents
+          <button
+            className="gold-btn full"
+            disabled={
+              busy ||
+              recording ||
+              Object.values(level2Uploads).some(item => item.status === 'uploading') ||
+              !level2Uploads.ninDocument?.documentId ||
+              !level2Uploads.videoSelfie?.documentId ||
+              !level2Uploads.addressProof?.documentId ||
+              (company && !level2Uploads.cacCertificate?.documentId)
+            }
+          >
+            {busy ? 'Submitting for review…' : 'Submit for Review'}
           </button>
         </form>
       ) : (
@@ -601,82 +777,34 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
           <form onSubmit={submitLevel3}>
             <h4>Previous property deal 1</h4>
-
-            <label>
-              Deal description
-              <input name="dealOneTitle" required />
-            </label>
-
-            <label>
-              Property location
-              <input name="dealOneLocation" required />
-            </label>
-
-            <label>
-              Transaction date
-              <input name="dealOneDate" type="date" />
-            </label>
-
-            <label>
-              Additional details
-              <textarea name="dealOneDetails" />
-            </label>
-
-            {fileField('dealProofOne', 'Proof of first completed deal', 'application/pdf,image/jpeg,image/png,image/webp')}
+            <label>Deal description<input name="dealOneTitle" required /></label>
+            <label>Property location<input name="dealOneLocation" required /></label>
+            <label>Transaction date<input name="dealOneDate" type="date" /></label>
+            <label>Additional details<textarea name="dealOneDetails" /></label>
+            {fileField('dealProofOne', 'Proof of first completed deal',
+              'application/pdf,image/jpeg,image/png,image/webp')}
 
             <h4>Previous property deal 2</h4>
-
-            <label>
-              Deal description
-              <input name="dealTwoTitle" required />
-            </label>
-
-            <label>
-              Property location
-              <input name="dealTwoLocation" required />
-            </label>
-
-            <label>
-              Transaction date
-              <input name="dealTwoDate" type="date" />
-            </label>
-
-            <label>
-              Additional details
-              <textarea name="dealTwoDetails" />
-            </label>
-
-            {fileField('dealProofTwo', 'Proof of second completed deal', 'application/pdf,image/jpeg,image/png,image/webp')}
+            <label>Deal description<input name="dealTwoTitle" required /></label>
+            <label>Property location<input name="dealTwoLocation" required /></label>
+            <label>Transaction date<input name="dealTwoDate" type="date" /></label>
+            <label>Additional details<textarea name="dealTwoDetails" /></label>
+            {fileField('dealProofTwo', 'Proof of second completed deal',
+              'application/pdf,image/jpeg,image/png,image/webp')}
 
             <h4>Landlord reference</h4>
-
-            <label>
-              Landlord full name
-              <input name="landlordName" required />
-            </label>
-
+            <label>Landlord full name<input name="landlordName" required /></label>
             <div className="form-row">
-              <label>
-                Landlord phone
-                <input name="landlordPhone" required />
-              </label>
-
-              <label>
-                Relationship
-                <input name="landlordRelationship" required />
-              </label>
+              <label>Landlord phone<input name="landlordPhone" required /></label>
+              <label>Relationship<input name="landlordRelationship" required /></label>
             </div>
-
-            {fileField('landlordReference', 'Landlord reference document', 'application/pdf,image/jpeg,image/png,image/webp')}
+            {fileField('landlordReference', 'Landlord reference document',
+              'application/pdf,image/jpeg,image/png,image/webp')}
 
             <h4>Business office</h4>
-
-            <label>
-              Office address
-              <input name="officeAddress" required />
-            </label>
-
-            {fileField('officePhoto', 'Photo of your business office', 'image/jpeg,image/png,image/webp')}
+            <label>Office address<input name="officeAddress" required /></label>
+            {fileField('officePhoto', 'Photo of your business office',
+              'image/jpeg,image/png,image/webp')}
 
             <button className="gold-btn full" disabled={busy}>
               Apply for Trusted Agent status

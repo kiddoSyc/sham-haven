@@ -107,3 +107,198 @@ html{scroll-padding-top:88px}body{background:#f5f7fa;color:#17212b}.app-shell{ba
 .agent-verification-center .checkline{display:flex;align-items:center;gap:9px}
 .agent-verification-center .checkline input{width:auto}
 .trusted-agent-badge{border-color:rgba(214,174,82,.5)!important;color:#d8b56a!important}
+
+
+.file-selection-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 9px;
+  color: #42c98b;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.upload-progress {
+  padding: 14px;
+  border: 1px solid rgba(212, 175, 55, 0.3);
+  border-radius: 12px;
+  background: rgba(212, 175, 55, 0.06);
+}
+
+.upload-progress-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+  font-size: 13px;
+}
+
+.upload-progress-heading span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.upload-progress-heading b {
+  color: #d4af37;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-progress-track {
+  width: 100%;
+  height: 7px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: rgba(255,255,255,0.1);
+}
+
+.upload-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: #d4af37;
+  transition: width 0.2s ease;
+}
+
+.upload-progress small {
+  display: block;
+  margin-top: 9px;
+  opacity: 0.7;
+}
+
+
+/* Agent verification: readability and instant-upload layout */
+.agent-verification-center {
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.agent-verification-center form {
+  display: grid;
+  gap: 16px;
+}
+
+.agent-verification-center h4 {
+  font-size: 15px;
+  line-height: 1.45;
+  margin: 18px 0 8px;
+}
+
+.agent-verification-center p,
+.agent-verification-center .modal-help {
+  line-height: 1.7;
+  margin-top: 8px;
+  margin-bottom: 12px;
+}
+
+.agent-verification-center label {
+  line-height: 1.55;
+}
+
+.agent-verification-center label > small {
+  display: block;
+  line-height: 1.6;
+  margin-top: 5px;
+}
+
+.agent-verification-center .verification-level-head {
+  gap: 14px;
+  padding: 18px 0 12px;
+  margin-top: 16px;
+}
+
+.agent-verification-center .verification-level-head b {
+  line-height: 1.5;
+}
+
+.agent-verification-center .checkline {
+  align-items: flex-start;
+  line-height: 1.6;
+}
+
+.agent-verification-center .guided-face-capture {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--border, rgba(120, 130, 145, .2));
+  border-radius: 14px;
+}
+
+.agent-verification-center .guided-face-capture b {
+  line-height: 1.5;
+}
+
+.agent-verification-center .level2-upload-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 15px;
+  border: 1px solid var(--border, rgba(120, 130, 145, .22));
+  border-radius: 13px;
+  line-height: 1.55;
+}
+
+.agent-verification-center .level2-upload-title {
+  font-weight: 600;
+}
+
+.agent-verification-center .level2-upload-card input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+}
+
+.agent-verification-center .level2-upload-feedback,
+.agent-verification-center .level2-upload-success,
+.agent-verification-center .level2-upload-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.agent-verification-center .level2-upload-success {
+  color: var(--success, #16865b);
+}
+
+.agent-verification-center .level2-upload-error {
+  color: var(--danger, #c44747);
+}
+
+.agent-verification-center .level2-progress-track {
+  display: block;
+  width: 100%;
+  height: 7px;
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--border, rgba(120, 130, 145, .2));
+}
+
+.agent-verification-center .level2-progress-track > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent, #168f83);
+  transition: width .2s ease;
+}
+
+@media (max-width: 600px) {
+  .agent-verification-center form {
+    gap: 13px;
+  }
+
+  .agent-verification-center .guided-face-capture,
+  .agent-verification-center .level2-upload-card {
+    padding: 13px;
+  }
+
+  .agent-verification-center .verification-level-head {
+    align-items: flex-start;
+  }
+}

@@ -1,0 +1,1 @@
+ALTER TYPE "AgentDocumentStatus" ADD VALUE 'DRAFT' BEFORE 'UPLOADED';

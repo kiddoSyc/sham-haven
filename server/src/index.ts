@@ -256,6 +256,7 @@ function validPrivateBuffer(file: Express.Multer.File): boolean {
 const privateUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:9*1024*1024,files:8,fields:12,fieldSize:16*1024},fileFilter:(_req,file,cb)=>cb(null,['application/pdf','image/jpeg','image/png','image/webp','video/mp4','video/webm'].includes(file.mimetype))});
 const otpLimiter = rateLimit({windowMs:15*60*1000,limit:6,standardHeaders:true,legacyHeaders:false,message:{error:'Too many verification-code requests. Try again later.'}});
 const verificationUploadLimiter=rateLimit({windowMs:60*60*1000,limit:8,standardHeaders:true,legacyHeaders:false,message:{error:'Too many verification uploads. Try again later.'}});
+const level2DraftUploadLimiter=rateLimit({windowMs:60*60*1000,limit:15,standardHeaders:true,legacyHeaders:false,message:{error:'Too many Level 2 document uploads. Try again later.'}});
 const phoneChangeLimiter=rateLimit({windowMs:60*60*1000,limit:5,standardHeaders:true,legacyHeaders:false,message:{error:'Too many phone-number changes. Try again later.'}});
 function otpHash(code:string): string { return crypto.createHmac('sha256',JWT_SECRET).update(code).digest('hex'); }
 async function deliverAgentEmailVerificationLink(destination:string,token:string,profileId:string):Promise<void>{
@@ -370,35 +371,162 @@ app.put('/api/agent/verification/level-1',auth,allow(Role.AGENT),asyncRoute(asyn
   await prisma.auditLog.create({data:{actorId:req.user!.id,action:'AGENT_LEVEL_1_SUBMITTED',targetType:'AgentProfile',targetId:profile.id,metadata:{higherLevelsReset:true}}});
   res.json({status:updated.level1Status,message:'Level 1 profile submitted for manual review.'});
 }));
-app.post('/api/agent/verification/level-2',auth,allow(Role.AGENT),verificationUploadLimiter,privateUpload.fields([{name:'ninDocument',maxCount:1},{name:'videoSelfie',maxCount:1},{name:'addressProof',maxCount:1},{name:'cacCertificate',maxCount:1}]),asyncRoute(async(req,res)=>{
+app.post('/api/agent/verification/level-2/documents',auth,allow(Role.AGENT),level2DraftUploadLimiter,privateUpload.single('file'),asyncRoute(async(req,res)=>{
   const storageError=privateStorageConfigError();if(storageError)return res.status(503).json({error:storageError});
-  const body=z.object({bankAccountHolderName:z.string().trim().min(3).max(120),isRegisteredCompany:z.enum(['true','false']),guarantorName:z.string().trim().min(3).max(120),guarantorPhone:z.string().trim().min(8).max(24),guarantorRelationship:z.string().trim().min(2).max(80)}).parse(req.body);
-  const profile=await prisma.agentProfile.findUnique({where:{userId:req.user!.id},select:{id:true,level1Status:true,level2Status:true,legalName:true}});if(!profile)return res.status(404).json({error:'Agent profile not found.'});
+  const file=req.file;if(!file)return res.status(400).json({error:'Choose a valid document to upload.'});
+  const type=z.enum(['NIN_DOCUMENT','VIDEO_SELFIE','ADDRESS_PROOF','CAC_CERTIFICATE']).parse(req.body.type) as AgentDocumentType;
+  const profile=await prisma.agentProfile.findUnique({where:{userId:req.user!.id},select:{id:true,level1Status:true,level2Status:true}});
+  if(!profile)return res.status(404).json({error:'Agent profile not found.'});
+  if(profile.level1Status!==VerificationStatus.APPROVED)return res.status(409).json({error:'Level 1 must be approved before uploading Level 2 documents.'});
+  if(isReviewPending(profile.level2Status))return res.status(409).json({error:'Your Level 2 application is already awaiting administrator review.'});
+  const documentMimes=['application/pdf','image/jpeg','image/png','image/webp'];
+  if(!validPrivateBuffer(file))return res.status(400).json({error:'The file does not match its declared file type.'});
+  if(type==='VIDEO_SELFIE'&&!['video/mp4','video/webm'].includes(file.mimetype))return res.status(400).json({error:'The guided face video must be an MP4 or WebM video.'});
+  if(type!=='VIDEO_SELFIE'&&!documentMimes.includes(file.mimetype))return res.status(400).json({error:'This document must be a PDF or image.'});
+  const stored=await savePrivateDocument(file);
+  let document;
+  try{
+    document=await prisma.agentVerificationDocument.create({data:{
+      profileId:profile.id,
+      level:AgentVerificationLevel.LEVEL_2,
+      type,
+      status:AgentDocumentStatus.DRAFT,
+      storageProvider:AgentPrivateStorageProvider.CLOUDINARY_PRIVATE,
+      storageKey:stored.storageKey,
+      originalName:path.basename(file.originalname).slice(0,180),
+      mimeType:file.mimetype,
+      sizeBytes:file.size,
+      checksumSha256:stored.checksum
+    },select:{id:true,type:true,status:true,originalName:true,sizeBytes:true}});
+  }catch(error){
+    await deletePrivateDocument(AgentPrivateStorageProvider.CLOUDINARY_PRIVATE,stored.storageKey).catch(()=>{});
+    throw error;
+  }
+  await prisma.auditLog.create({data:{actorId:req.user!.id,action:'AGENT_LEVEL_2_DOCUMENT_DRAFT_UPLOADED',targetType:'AgentVerificationDocument',targetId:document.id,metadata:{type}}});
+  res.status(201).json({document,message:'Document uploaded securely.'});
+}));
+app.post('/api/agent/verification/level-2',auth,allow(Role.AGENT),asyncRoute(async(req,res)=>{
+  const body=z.object({
+    bankAccountHolderName:z.string().trim().min(3).max(120),
+    isRegisteredCompany:z.boolean(),
+    guarantorName:z.string().trim().min(3).max(120),
+    guarantorPhone:z.string().trim().min(8).max(24),
+    guarantorRelationship:z.string().trim().min(2).max(80),
+    documentIds:z.object({
+      ninDocument:z.string().min(1),
+      videoSelfie:z.string().min(1),
+      addressProof:z.string().min(1),
+      cacCertificate:z.string().min(1).optional()
+    })
+  }).parse(req.body);
+
+  const profile=await prisma.agentProfile.findUnique({
+    where:{userId:req.user!.id},
+    select:{id:true,level1Status:true,level2Status:true,legalName:true}
+  });
+  if(!profile)return res.status(404).json({error:'Agent profile not found.'});
   if(isReviewPending(profile.level2Status))return res.status(409).json({error:'Your Level 2 documents are already awaiting administrator review.'});
   if(profile.level1Status!==VerificationStatus.APPROVED)return res.status(409).json({error:'Level 1 must be approved before Level 2 can be submitted.'});
-  const files=(req.files||{}) as Record<string,Express.Multer.File[]>;
-  const required:[string,AgentDocumentType][]=[['ninDocument',AgentDocumentType.NIN_DOCUMENT],['videoSelfie',AgentDocumentType.VIDEO_SELFIE],['addressProof',AgentDocumentType.ADDRESS_PROOF]];
-  if(required.some(([field])=>!files[field]?.[0]))return res.status(400).json({error:'Upload your NIN document, complete the guided face video capture and upload proof of address.'});
-  if(body.isRegisteredCompany==='true'&&!files.cacCertificate?.[0])return res.status(400).json({error:'Registered companies must upload their CAC certificate.'});
-  const all=[...required.map(([field,type])=>({file:files[field][0],type})),...(files.cacCertificate?.[0]?[{file:files.cacCertificate[0],type:AgentDocumentType.CAC_CERTIFICATE}]:[])];
-  if(all.some(x=>!validPrivateBuffer(x.file)))return res.status(400).json({error:'One or more uploaded files do not match their declared file type.'});
+
+  if(body.bankAccountHolderName.toLowerCase().replace(/\s+/g,' ')!==profile.legalName?.toLowerCase().replace(/\s+/g,' '))
+    return res.status(400).json({error:'The bank account holder name must match your approved legal name.'});
+
+  if(body.isRegisteredCompany&&!body.documentIds.cacCertificate)
+    return res.status(400).json({error:'Registered companies must upload their CAC certificate.'});
+  if(!body.isRegisteredCompany&&body.documentIds.cacCertificate)
+    return res.status(400).json({error:'A CAC certificate was supplied for a personal application.'});
+
+  const expected=[
+    {id:body.documentIds.ninDocument,type:AgentDocumentType.NIN_DOCUMENT},
+    {id:body.documentIds.videoSelfie,type:AgentDocumentType.VIDEO_SELFIE},
+    {id:body.documentIds.addressProof,type:AgentDocumentType.ADDRESS_PROOF},
+    ...(body.isRegisteredCompany?[{id:body.documentIds.cacCertificate!,type:AgentDocumentType.CAC_CERTIFICATE}]:[])
+  ];
+  const ids=expected.map(x=>x.id);
+  if(new Set(ids).size!==ids.length)return res.status(400).json({error:'Each verification document must be a separate upload.'});
+
+  const documents=await prisma.agentVerificationDocument.findMany({
+    where:{
+      id:{in:ids},
+      profileId:profile.id,
+      level:AgentVerificationLevel.LEVEL_2,
+      status:AgentDocumentStatus.DRAFT
+    },
+    select:{id:true,type:true,mimeType:true}
+  });
+
+  if(documents.length!==expected.length)
+    return res.status(400).json({error:'One or more uploaded documents are missing or no longer available. Upload them again.'});
+
   const documentMimes=['application/pdf','image/jpeg','image/png','image/webp'];
-  if(!documentMimes.includes(files.ninDocument[0].mimetype)||!documentMimes.includes(files.addressProof[0].mimetype))return res.status(400).json({error:'The NIN document and proof of address must be PDFs or images.'});
-  if(!['video/mp4','video/webm'].includes(files.videoSelfie[0].mimetype))return res.status(400).json({error:'The guided face video must be an MP4 or WebM video.'});
-  if(files.cacCertificate?.[0]&&!documentMimes.includes(files.cacCertificate[0].mimetype))return res.status(400).json({error:'The CAC certificate must be a PDF or image.'});
-  if(body.bankAccountHolderName.toLowerCase().replace(/\s+/g,' ')!==profile.legalName?.toLowerCase().replace(/\s+/g,' '))return res.status(400).json({error:'The bank account holder name must match your approved legal name.'});
+  for(const item of expected){
+    const doc=documents.find(d=>d.id===item.id);
+    if(!doc||doc.type!==item.type)
+      return res.status(400).json({error:'The uploaded documents do not match the required verification fields.'});
+    if(item.type===AgentDocumentType.VIDEO_SELFIE){
+      if(!['video/mp4','video/webm'].includes(doc.mimeType))
+        return res.status(400).json({error:'The guided face video must be an MP4 or WebM video.'});
+    }else if(!documentMimes.includes(doc.mimeType)){
+      return res.status(400).json({error:'The verification documents must be PDFs or images.'});
+    }
+  }
+
   const level2SubmittedAt=new Date();
-  const saved=[] as Array<{type:AgentDocumentType;storageKey:string;checksum:string;file:Express.Multer.File}>;
-  try{for(const item of all){const stored=await savePrivateDocument(item.file);saved.push({...stored,type:item.type,file:item.file});}}
-  catch(error){for(const x of saved)await deletePrivateDocument(AgentPrivateStorageProvider.CLOUDINARY_PRIVATE,x.storageKey).catch(()=>{});throw error;}
-  try{await prisma.$transaction(async(tx)=>{
-    // Keep previous submissions as review history; new documents are appended.
-    await tx.agentVerificationDocument.createMany({data:saved.map(x=>({profileId:profile.id,level:AgentVerificationLevel.LEVEL_2,type:x.type,status:AgentDocumentStatus.UPLOADED,storageProvider:AgentPrivateStorageProvider.CLOUDINARY_PRIVATE,storageKey:x.storageKey,originalName:path.basename(x.file.originalname).slice(0,180),mimeType:x.file.mimetype,sizeBytes:x.file.size,checksumSha256:x.checksum,uploadedAt:level2SubmittedAt,updatedAt:level2SubmittedAt}))});
-    await tx.agentProfile.update({where:{id:profile.id},data:{bankAccountHolderName:body.bankAccountHolderName,isRegisteredCompany:body.isRegisteredCompany==='true',guarantorName:body.guarantorName,guarantorPhone:body.guarantorPhone,guarantorRelationship:body.guarantorRelationship,level2Status:VerificationStatus.PENDING,level3Status:VerificationStatus.NOT_SUBMITTED,verificationStatus:VerificationStatus.NOT_SUBMITTED,trustedAt:null,reviewNote:null,level2SubmittedAt}});
-    await tx.property.updateMany({where:{ownerId:req.user!.id,status:ListingStatus.PUBLISHED},data:{status:ListingStatus.PAUSED}});
-  });}catch(error){for(const x of saved)await deletePrivateDocument(AgentPrivateStorageProvider.CLOUDINARY_PRIVATE,x.storageKey).catch(()=>{});if(error instanceof Prisma.PrismaClientKnownRequestError&&error.code==='P2002')return res.status(409).json({error:'This verification submission conflicts with an existing record. Contact support.'});throw error;}
-  await prisma.auditLog.create({data:{actorId:req.user!.id,action:'AGENT_LEVEL_2_SUBMITTED',targetType:'AgentProfile',targetId:profile.id,metadata:{documentCount:saved.length,identityReview:'MANUAL_NIN_DOCUMENT_AND_GUIDED_VIDEO'}}});
-  res.status(201).json({status:VerificationStatus.PENDING,message:'Level 2 identity documents submitted securely for manual review.'});
+
+  await prisma.$transaction(async(tx)=>{
+    const updatedDocuments=await tx.agentVerificationDocument.updateMany({
+      where:{
+        id:{in:ids},
+        profileId:profile.id,
+        level:AgentVerificationLevel.LEVEL_2,
+        status:AgentDocumentStatus.DRAFT
+      },
+      data:{
+        status:AgentDocumentStatus.UPLOADED,
+        uploadedAt:level2SubmittedAt,
+        updatedAt:level2SubmittedAt
+      }
+    });
+    if(updatedDocuments.count!==ids.length)
+      throw new Error('Some uploaded documents changed before submission. Please refresh and try again.');
+
+    await tx.agentProfile.update({
+      where:{id:profile.id},
+      data:{
+        bankAccountHolderName:body.bankAccountHolderName,
+        isRegisteredCompany:body.isRegisteredCompany,
+        guarantorName:body.guarantorName,
+        guarantorPhone:body.guarantorPhone,
+        guarantorRelationship:body.guarantorRelationship,
+        level2Status:VerificationStatus.PENDING,
+        level3Status:VerificationStatus.NOT_SUBMITTED,
+        verificationStatus:VerificationStatus.NOT_SUBMITTED,
+        trustedAt:null,
+        reviewNote:null,
+        level2SubmittedAt
+      }
+    });
+
+    await tx.property.updateMany({
+      where:{ownerId:req.user!.id,status:ListingStatus.PUBLISHED},
+      data:{status:ListingStatus.PAUSED}
+    });
+  });
+
+  await prisma.auditLog.create({
+    data:{
+      actorId:req.user!.id,
+      action:'AGENT_LEVEL_2_SUBMITTED',
+      targetType:'AgentProfile',
+      targetId:profile.id,
+      metadata:{documentCount:ids.length,identityReview:'MANUAL_NIN_DOCUMENT_AND_GUIDED_VIDEO'}
+    }
+  });
+
+  res.status(201).json({
+    status:VerificationStatus.PENDING,
+    message:'Level 2 identity documents submitted securely for manual review.'
+  });
 }));
 app.post('/api/agent/verification/level-3',auth,allow(Role.AGENT),verificationUploadLimiter,privateUpload.fields([{name:'dealProofOne',maxCount:1},{name:'dealProofTwo',maxCount:1},{name:'landlordReference',maxCount:1},{name:'officePhoto',maxCount:1}]),asyncRoute(async(req,res)=>{
   const storageError=privateStorageConfigError();if(storageError)return res.status(503).json({error:storageError});
@@ -434,10 +562,10 @@ app.get('/api/agent/verification/documents/:id',auth,allow(Role.AGENT),asyncRout
 }));
 app.get('/api/admin/agent-verification',auth,allow(Role.ADMIN),requireAdminLevel(AdminLevel.ADMIN),asyncRoute(async(_req,res)=>{
   const rows=await prisma.agentProfile.findMany({where:{OR:[{level1Status:{in:[VerificationStatus.PENDING,VerificationStatus.UNDER_REVIEW]}},{level2Status:{in:[VerificationStatus.PENDING,VerificationStatus.UNDER_REVIEW]}},{level3Status:{in:[VerificationStatus.PENDING,VerificationStatus.UNDER_REVIEW]}}]},select:{id:true,level1Status:true,level2Status:true,level3Status:true,legalName:true,operatingState:true,operatingCity:true,profilePhotoUrl:true,bankAccountHolderName:true,isRegisteredCompany:true,guarantorName:true,guarantorPhone:true,guarantorRelationship:true,createdAt:true,user:{select:{id:true,name:true,email:true,phone:true}},documents:{select:{id:true,level:true,type:true,status:true,originalName:true,mimeType:true,sizeBytes:true,reviewNote:true,uploadedAt:true}},trustEvidence:true,reviews:{include:{reviewer:{select:{name:true}}},orderBy:{createdAt:'desc'}}},orderBy:{createdAt:'asc'}});
-  res.json(rows.map(p=>({id:p.id,applicant:p.user,levels:{level1:p.level1Status,level2:p.level2Status,level3:p.level3Status},profile:{legalName:p.legalName,operatingState:p.operatingState,operatingCity:p.operatingCity,profilePhotoUrl:p.profilePhotoUrl,bankAccountHolderName:p.bankAccountHolderName,isRegisteredCompany:p.isRegisteredCompany,guarantorName:p.guarantorName,guarantorPhone:p.guarantorPhone,guarantorRelationship:p.guarantorRelationship},documents:p.documents,evidence:p.trustEvidence,reviews:p.reviews})));
+  res.json(rows.map(p=>({id:p.id,applicant:p.user,levels:{level1:p.level1Status,level2:p.level2Status,level3:p.level3Status},profile:{legalName:p.legalName,operatingState:p.operatingState,operatingCity:p.operatingCity,profilePhotoUrl:p.profilePhotoUrl,bankAccountHolderName:p.bankAccountHolderName,isRegisteredCompany:p.isRegisteredCompany,guarantorName:p.guarantorName,guarantorPhone:p.guarantorPhone,guarantorRelationship:p.guarantorRelationship},documents:p.documents.filter(d=>d.status!==AgentDocumentStatus.DRAFT),evidence:p.trustEvidence,reviews:p.reviews})));
 }));
 app.get('/api/admin/agent-verification/documents/:id',auth,allow(Role.ADMIN),requireAdminLevel(AdminLevel.ADMIN),asyncRoute(async(req,res)=>{
-  const doc=await prisma.agentVerificationDocument.findUnique({where:{id:req.params.id}});if(!doc)return res.status(404).json({error:'Document not found.'});
+  const doc=await prisma.agentVerificationDocument.findUnique({where:{id:req.params.id}});if(!doc||doc.status===AgentDocumentStatus.DRAFT)return res.status(404).json({error:'Document not found.'});
   let plain:Buffer;try{plain=decryptPrivateBuffer(await readPrivateDocument(doc.storageProvider,doc.storageKey));}catch{return res.status(404).json({error:'Private document unavailable.'});}
   if(doc.checksumSha256&&crypto.createHash('sha256').update(plain).digest('hex')!==doc.checksumSha256)return res.status(500).json({error:'The stored document failed its integrity check.'});
   await prisma.auditLog.create({data:{actorId:req.user!.id,action:'PRIVATE_AGENT_DOCUMENT_ACCESSED',targetType:'AgentVerificationDocument',targetId:doc.id}});
