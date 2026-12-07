@@ -171,7 +171,7 @@ function AdminConsole({ user, onBack, onLogout }: { user: User; onBack: () => vo
 
           <div className="application-meta">
             {(['LEVEL_1', 'LEVEL_2', 'LEVEL_3'] as const).map(level => {
-              const key = level.toLowerCase() as
+              const key = level.toLowerCase().replace('_', '') as
                 'level1' | 'level2' | 'level3';
 
               return (
@@ -244,7 +244,7 @@ function AdminConsole({ user, onBack, onLogout }: { user: User; onBack: () => vo
           <div className="admin-actions">
             {(['LEVEL_1', 'LEVEL_2', 'LEVEL_3'] as const)
               .filter(level => {
-                const key = level.toLowerCase() as
+                const key = level.toLowerCase().replace('_', '') as
                   'level1' | 'level2' | 'level3';
 
                 return ['PENDING', 'UNDER_REVIEW'].includes(
