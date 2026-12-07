@@ -241,18 +241,54 @@ export default function AgentVerificationCenter({ onDone }: { onDone: () => void
 
   async function uploadPhoto() {
     const selectedPhoto = photoInputRef.current?.files?.[0];
+
     if (!selectedPhoto) {
       setError('Choose a profile photo first.');
       return;
     }
 
-    const fd = new FormData();
-    fd.append('profilePhoto', selectedPhoto);
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(selectedPhoto.type)) {
+      setError('Use a JPG, PNG or WEBP image.');
+      return;
+    }
 
-    if (await run(() => api('/agent/verification/profile-photo', {
-      method: 'POST',
-      body: fd
-    }))) {
+    if (selectedPhoto.size > 5 * 1024 * 1024) {
+      setError('Profile photo must be under 5 MB.');
+      return;
+    }
+
+    if (await run(async () => {
+      const signed = await api('/agent/verification/profile-photo/signature', {
+        method: 'POST'
+      });
+
+      const fd = new FormData();
+      fd.append('file', selectedPhoto);
+      fd.append('api_key', signed.apiKey);
+      fd.append('timestamp', String(signed.timestamp));
+      fd.append('public_id', signed.publicId);
+      fd.append('signature', signed.signature);
+
+      const uploadResponse = await fetch(
+        `https://api.cloudinary.com/v1_1/${signed.cloudName}/image/upload`,
+        { method: 'POST', body: fd }
+      );
+
+      const uploaded = await uploadResponse.json().catch(() => ({}));
+
+      if (!uploadResponse.ok) {
+        throw new Error(uploaded.error?.message || 'Cloudinary upload failed.');
+      }
+
+      if (uploaded.public_id !== signed.publicId) {
+        throw new Error('Cloudinary returned an unexpected profile photo.');
+      }
+
+      return api('/agent/verification/profile-photo/save', {
+        method: 'POST',
+        body: JSON.stringify({ publicId: uploaded.public_id })
+      });
+    })) {
       if (photoInputRef.current) photoInputRef.current.value = '';
     }
   }

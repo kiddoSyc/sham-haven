@@ -256,6 +256,8 @@ function validPrivateBuffer(file: Express.Multer.File): boolean {
 const privateUpload = multer({storage:multer.memoryStorage(),limits:{fileSize:9*1024*1024,files:8,fields:12,fieldSize:16*1024},fileFilter:(_req,file,cb)=>cb(null,['application/pdf','image/jpeg','image/png','image/webp','video/mp4','video/webm'].includes(file.mimetype))});
 const otpLimiter = rateLimit({windowMs:15*60*1000,limit:6,standardHeaders:true,legacyHeaders:false,message:{error:'Too many verification-code requests. Try again later.'}});
 const verificationUploadLimiter=rateLimit({windowMs:60*60*1000,limit:8,standardHeaders:true,legacyHeaders:false,message:{error:'Too many verification uploads. Try again later.'}});
+const profilePhotoSignatureLimiter=rateLimit({windowMs:60*60*1000,limit:8,standardHeaders:true,legacyHeaders:false,message:{error:'Too many profile photo upload requests. Try again later.'}});
+const profilePhotoSaveLimiter=rateLimit({windowMs:60*60*1000,limit:8,standardHeaders:true,legacyHeaders:false,message:{error:'Too many profile photo saves. Try again later.'}});
 const level2DraftUploadLimiter=rateLimit({windowMs:60*60*1000,limit:15,standardHeaders:true,legacyHeaders:false,message:{error:'Too many Level 2 document uploads. Try again later.'}});
 const phoneChangeLimiter=rateLimit({windowMs:60*60*1000,limit:5,standardHeaders:true,legacyHeaders:false,message:{error:'Too many phone-number changes. Try again later.'}});
 function otpHash(code:string): string { return crypto.createHmac('sha256',JWT_SECRET).update(code).digest('hex'); }
@@ -281,19 +283,48 @@ app.put('/api/agent/verification/phone',auth,allow(Role.AGENT),phoneChangeLimite
   if(profile){await prisma.$transaction([prisma.agentProfile.update({where:{id:profile.id},data:{phoneVerifiedAt:null,level1Status:VerificationStatus.NOT_SUBMITTED,level2Status:VerificationStatus.NOT_SUBMITTED,level3Status:VerificationStatus.NOT_SUBMITTED,verificationStatus:VerificationStatus.NOT_SUBMITTED,trustedAt:null,reviewNote:null}}),prisma.agentContactVerification.updateMany({where:{profileId:profile.id,channel:AgentContactChannel.PHONE,verifiedAt:null},data:{expiresAt:new Date()}}),prisma.property.updateMany({where:{ownerId:req.user!.id,status:ListingStatus.PUBLISHED},data:{status:ListingStatus.PAUSED}})]);await prisma.auditLog.create({data:{actorId:req.user!.id,action:'AGENT_PHONE_NUMBER_CHANGED',targetType:'AgentProfile',targetId:profile.id}});}
   res.json({message:'Phone number updated. Verify it using the code we send.'});
 }));
-app.post('/api/agent/verification/profile-photo',auth,allow(Role.AGENT),verificationUploadLimiter,privateUpload.single('profilePhoto'),asyncRoute(async(req,res)=>{
-  const file=req.file;if(!file)return res.status(400).json({error:'Choose a profile photo.'});
-  if(!['image/jpeg','image/png','image/webp'].includes(file.mimetype)||!validPrivateBuffer(file))return res.status(400).json({error:'Use a valid JPG, PNG or WEBP profile photo.'});
-  if(!process.env.CLOUDINARY_CLOUD_NAME||!process.env.CLOUDINARY_API_KEY||!process.env.CLOUDINARY_API_SECRET)return res.status(503).json({error:'Profile photo storage is not configured. Add Cloudinary credentials in Render.'});
-  const uploaded=await new Promise<{secure_url:string}>((resolve,reject)=>{const stream=cloudinary.uploader.upload_stream({folder:'sham-haven/agent-profiles',resource_type:'image',allowed_formats:['jpg','jpeg','png','webp'],transformation:[{width:800,height:800,crop:'limit',quality:'auto',fetch_format:'auto'}]},(error,result)=>error||!result?reject(error||new Error('Profile photo upload failed.')):resolve({secure_url:result.secure_url}));stream.end(file.buffer);});
+app.post('/api/agent/verification/profile-photo/signature',auth,allow(Role.AGENT),profilePhotoSignatureLimiter,asyncRoute(async(req,res)=>{
+  const cloudName=process.env.CLOUDINARY_CLOUD_NAME;
+  const apiKey=process.env.CLOUDINARY_API_KEY;
+  const apiSecret=process.env.CLOUDINARY_API_SECRET;
+  if(!cloudName||!apiKey||!apiSecret)return res.status(503).json({error:'Profile photo storage is not configured.'});
+
+  const timestamp=Math.floor(Date.now()/1000);
+  const publicId=`sham-haven/agent-profiles/agent_${req.user!.id}_${crypto.randomUUID()}`;
+  const paramsToSign={public_id:publicId,timestamp};
+  const signature=cloudinary.utils.api_sign_request(paramsToSign,apiSecret);
+
+  res.json({cloudName,apiKey,timestamp,publicId,signature});
+}));
+
+app.post('/api/agent/verification/profile-photo/save',auth,allow(Role.AGENT),profilePhotoSaveLimiter,asyncRoute(async(req,res)=>{
+  const {publicId}=z.object({publicId:z.string().min(1).max(300)}).parse(req.body);
+  const expectedPrefix=`sham-haven/agent-profiles/agent_${req.user!.id}_`;
+
+  if(!publicId.startsWith(expectedPrefix))return res.status(403).json({error:'This profile photo does not belong to your account.'});
+  if(!process.env.CLOUDINARY_API_SECRET)return res.status(503).json({error:'Cloudinary is not configured.'});
+
+  let uploaded:any;
+  try{
+    uploaded=await cloudinary.api.resource(publicId,{resource_type:'image',type:'upload'});
+  }catch{
+    return res.status(400).json({error:'Cloudinary could not verify the uploaded profile photo.'});
+  }
+
+  if(uploaded.public_id!==publicId||!uploaded.secure_url||!['jpg','jpeg','png','webp'].includes(uploaded.format)||uploaded.bytes>5*1024*1024){
+    return res.status(400).json({error:'Invalid profile photo. Use a JPG, PNG or WEBP image under 5 MB.'});
+  }
+
   const existing=await prisma.agentProfile.findUnique({where:{userId:req.user!.id},select:{id:true,profilePhotoUrl:true,level1Status:true}});
   if(!existing)return res.status(404).json({error:'Agent profile not found.'});
+
   const profile=await prisma.$transaction(async(tx)=>{
     const changed=Boolean(existing.profilePhotoUrl&&existing.profilePhotoUrl!==uploaded.secure_url&&existing.level1Status===VerificationStatus.APPROVED);
     const updated=await tx.agentProfile.update({where:{id:existing.id},data:{profilePhotoUrl:uploaded.secure_url,...(changed?{level1Status:VerificationStatus.NOT_SUBMITTED,level2Status:VerificationStatus.NOT_SUBMITTED,level3Status:VerificationStatus.NOT_SUBMITTED,verificationStatus:VerificationStatus.NOT_SUBMITTED,trustedAt:null,reviewNote:null}: {})}});
     if(changed)await tx.property.updateMany({where:{ownerId:req.user!.id,status:ListingStatus.PUBLISHED},data:{status:ListingStatus.PAUSED}});
     return updated;
   });
+
   await prisma.auditLog.create({data:{actorId:req.user!.id,action:'AGENT_PROFILE_PHOTO_UPDATED',targetType:'AgentProfile',targetId:profile.id}});
   res.json({profilePhotoUrl:profile.profilePhotoUrl,message:'Profile photo uploaded. If this replaced an approved identity photo, your verification has been reset for review.'});
 }));
